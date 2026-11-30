@@ -20,9 +20,9 @@
     "test:e2e": "jest --config ./test/jest-e2e.json"
   },
   "dependencies": {
-    "@nestjs/common": "^11.2.11",
-    "@nestjs/core": "^11.2.11",
-    "@nestjs/platform-express": "^11.2.11",
+    "@nestjs/common": "^11.2.12",
+    "@nestjs/core": "^11.2.12",
+    "@nestjs/platform-express": "^11.2.12",
     "aws-sdk": "^2.1530.0",
     "axios": "^1.21.1",
     "cookie-parser": "^1.4.7",
@@ -38,7 +38,7 @@
   "devDependencies": {
     "@nestjs/cli": "^11.0.24",
     "@nestjs/schematics": "^11.1.0",
-    "@nestjs/testing": "^11.2.11",
+    "@nestjs/testing": "^11.2.12",
     "@types/express": "^5.0.6",
     "@types/jest": "^29.5.2",
     "@types/node": "^20.19.43",
