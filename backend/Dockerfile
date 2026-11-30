@@ -19,8 +19,13 @@ RUN chmod +x fetch_env_from_vault.sh
 # ---- runtime stage ----
 FROM node:22.23.5-alpine3.24
 
-# Install curl, jq (used by fetch_env_from_vault.sh)
-RUN apk add --no-cache curl jq
+# The runtime needs only `node`: drop npm, npx, corepack and yarn, which the app never uses
+# once built (ifx-docs 14.1, section 5.5), together with their own vulnerability findings.
+RUN rm -rf /usr/local/lib/node_modules/npm /usr/local/lib/node_modules/corepack /opt/yarn-* \
+    /usr/local/bin/npm /usr/local/bin/npx /usr/local/bin/corepack /usr/local/bin/yarn /usr/local/bin/yarnpkg
+
+# Install curl, jq (used by fetch_env_from_vault.sh) and tini (see ENTRYPOINT)
+RUN apk add --no-cache curl jq tini
 
 WORKDIR /app
 
@@ -40,4 +45,9 @@ ENV ENV=$ENV
 RUN chown node:node /app
 USER 1000:1000
 
-CMD ["sh", "-c", "if [ \"$ENV\" = \"prod\" ]; then npm run start:prod; else sh fetch_env_from_vault.sh && npm run start:prod; fi"]
+# tini runs as PID 1 and passes SIGTERM on to node, which as PID 1 itself would ignore it
+# (npm used to do this), so the pod stops at once instead of after the grace period.
+ENTRYPOINT ["/sbin/tini", "--"]
+
+# Same as `npm run start:prod` (node dist/main), without npm
+CMD ["sh", "-c", "if [ \"$ENV\" = \"prod\" ]; then exec node dist/main; else sh fetch_env_from_vault.sh && exec node dist/main; fi"]
