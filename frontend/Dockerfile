@@ -29,6 +29,11 @@ RUN npm run build && npm prune --omit=dev --no-audit --no-fund
 # ---- runtime stage ----
 FROM node:22.23.5-alpine3.24
 
+# The runtime needs only `node`: drop npm, npx, corepack and yarn, which the app never uses
+# once built (ifx-docs 14.1, section 5.5), together with their own vulnerability findings.
+RUN rm -rf /usr/local/lib/node_modules/npm /usr/local/lib/node_modules/corepack /opt/yarn-* \
+    /usr/local/bin/npm /usr/local/bin/npx /usr/local/bin/corepack /usr/local/bin/yarn /usr/local/bin/yarnpkg
+
 WORKDIR /usr/src/app
 
 COPY --from=build --chown=node:node /usr/src/app ./
@@ -43,5 +48,5 @@ EXPOSE 3001
 RUN chown node:node /usr/src/app
 USER 1000:1000
 
-# Start the application (production start command)
-CMD ["npm", "run", "start"]
+# Start the application: same as `npm run start` (next start -p 3001), without npm
+CMD ["node", "node_modules/next/dist/bin/next", "start", "-p", "3001"]
