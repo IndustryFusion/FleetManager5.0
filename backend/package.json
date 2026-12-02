@@ -36,15 +36,15 @@
     "rxjs": "^7.8.2"
   },
   "devDependencies": {
-    "@nestjs/cli": "^11.0.24",
+    "@nestjs/cli": "^12.0.15",
     "@nestjs/schematics": "^11.1.0",
     "@nestjs/testing": "^11.2.11",
     "@types/express": "^5.0.6",
     "@types/jest": "^29.5.2",
     "@types/node": "^20.19.43",
     "@types/supertest": "^6.0.0",
-    "@typescript-eslint/eslint-plugin": "^6.21.0",
-    "@typescript-eslint/parser": "^6.21.0",
+    "@typescript-eslint/eslint-plugin": "^8.74.0",
+    "@typescript-eslint/parser": "^8.74.0",
     "eslint": "^8.42.0",
     "eslint-config-prettier": "^9.1.2",
     "eslint-plugin-prettier": "^5.5.7",
