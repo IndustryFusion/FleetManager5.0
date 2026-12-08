@@ -21,7 +21,8 @@ FROM node:22.23.5-alpine3.24
 
 # The runtime needs only `node`: drop npm, npx, corepack and yarn, which the app never uses
 # once built (ifx-docs 14.1, section 5.5), together with their own vulnerability findings.
-RUN rm -rf /usr/local/lib/node_modules/npm /usr/local/lib/node_modules/corepack /opt/yarn-* \
+# `apk upgrade` takes the Alpine security fixes published after the base image was built.
+RUN apk upgrade --no-cache && rm -rf /usr/local/lib/node_modules/npm /usr/local/lib/node_modules/corepack /opt/yarn-* \
     /usr/local/bin/npm /usr/local/bin/npx /usr/local/bin/corepack /usr/local/bin/yarn /usr/local/bin/yarnpkg
 
 # Install curl, jq (used by fetch_env_from_vault.sh) and tini (see ENTRYPOINT)
