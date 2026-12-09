@@ -22,7 +22,6 @@ import {
   FilteredEClassData,
 } from "@/interfaces/e-class";
 import { FilteredGeneralDataSchema } from "@/interfaces/schema-general";
-import * as XLSX from "xlsx";
 import { fetchAssetsRedux } from "@/redux/asset/assetsSlice";
 import { fetchTemplates } from "@/redux/templates/templatesSlice";
 import { useDispatch, useSelector } from "react-redux";
