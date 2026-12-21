@@ -23,10 +23,6 @@ name: SBOM
 on:
   workflow_call:
   workflow_dispatch:
-  pull_request:
-    paths:
-      - ".github/workflows/sbom.yaml"
-      - ".github/scripts/sbom.sh"
 
 permissions:
   contents: read

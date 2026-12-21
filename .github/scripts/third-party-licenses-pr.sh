@@ -52,7 +52,7 @@ if [ -n "${open}" ]; then
 fi
 
 {
-    echo "The third-party licenses changed. The license scan generated this file from FOSSA's report; a person decides and merges."
+    echo "The third-party licenses changed. The license scan generated this file; a person decides and merges."
     echo
     # GitHub takes descriptions of up to 65536 characters
     head -c 50000 "${changes}"

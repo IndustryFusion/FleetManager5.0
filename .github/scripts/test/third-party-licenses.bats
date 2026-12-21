@@ -14,8 +14,10 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 #
-# The generator of THIRD-PARTY-LICENSES.md (#1421): what it keeps, what it
-# refuses, and when two files say the same.
+# The scan of the third-party licenses: which packages it finds and with which
+# texts, which licenses it refuses, what the file keeps, and when two files say
+# the same. syft's answers are written by hand here; the license scan itself
+# runs in every pull request that changes it.
 
 # shellcheck disable=SC2016,SC2030,SC2031  # literal text; bats runs each test in a subshell
 bats_require_minimum_version 1.5.0
@@ -26,189 +28,201 @@ FILE="${ROOT}/THIRD-PARTY-LICENSES.md"
 
 setup() {
     cd "${BATS_TEST_TMPDIR}" || return 1
-    report 12/17/26 1111111 "pkg-a (1.0)|MIT" "@org/pkg-b (2.0)|ISC" > report.md
     printf 'old\n<!-- MANUAL BEGIN: maintained by hand, kept by the generator -->\nby hand: & \\1 $x\n<!-- MANUAL END -->\nold\n' > current.md
+    packages "pkg-a|1.0|MIT|MIT text" "@org/pkg-b|2.0|ISC|ISC text" > packages.json
 }
 
-# report <date> <revision> "<name (version)>|<licenses>"...: a report as FOSSA writes it
-report() {
-    local row
-    printf -- '---\n\n# 3rd-Party Software for [https://example.org/raw.git]()\n\nDate generated | Revision ID\n:---: | :---:\n%s | %s\n\n---\n\n' "$1" "$2"
-    printf '## Declared License\nNo declared license found\n\n## First Party Licenses\n**No licenses found.**\n\n## Dependencies\n\nPackage|Licenses|Concluded Licenses\n---|---|---\n'
-    shift 2
-    for row in "$@"; do printf '**[%s](#anchor)**|%s|-\n' "${row%|*}" "${row#*|}"; done
-    for row in "$@"; do
-        printf '\n### [%s](https://example.org/)\n#### Declared Licenses\n%s\n```\nCopyright (c) Somebody\n```\n' "${row%|*}" "${row#*|}"
-        printf '**Authors**: Jane Doe, jane@example.org\n**Authors**: joe@example.org\n'
+# packages "<name>|<version>|<license>|<text>"...: what collect writes
+packages() {
+    python3 -c 'import json, sys
+print(json.dumps([dict(type="npm", name=n, version=v, url="https://example.org/", licenses=[l] if l else [], texts=[t] if t else [])
+                  for n, v, l, t in (a.split("|") for a in sys.argv[1:])]))' "$@"
+}
+
+# syft "<name>|<version>|<license>|<path>"...: what syft writes
+syft() {
+    python3 -c 'import json, sys
+print(json.dumps({"artifacts": [dict(name=n, version=v, licenses=[{"value": x} for x in l.split(";") if x],
+                                     locations=[{"path": p}], metadata={})
+                                for n, v, l, p in (a.split("|") for a in sys.argv[1:])]}))' "$@"
+}
+
+collect() { python3 "${TOOL}" collect --kind "$1" --syft syft.json --root root --output out.json; }
+build() {
+    python3 "${TOOL}" build --current "${2:-current.md}" --name "Some Project" \
+        --url https://example.org/project --output "${3:-new.md}" "$1"
+}
+# judged <license>: 1 when it is refused, 0 when not
+judged() {
+    packages "pkg|1|$1|" > judged.json
+    python3 "${TOOL}" check judged.json > /dev/null && echo 0 || echo "$?"
+}
+
+# ---- collect
+
+@test "npm: the installed packages with their texts, not the folders inside them or the application" {
+    mkdir -p root/node_modules/@org/b/node_modules/c root/node_modules/a/sub root/node_modules/a/dist
+    echo 'text a' > root/node_modules/a/LICENSE
+    echo 'text bundled' > root/node_modules/a/dist/x.LICENSE.txt
+    echo 'code' > root/node_modules/a/license.js
+    echo 'text b' > root/node_modules/@org/b/LICENCE.md
+    echo 'text c' > root/node_modules/@org/b/node_modules/c/COPYING
+    syft "a|1|MIT|/node_modules/a/package.json" "a/sub|1||/node_modules/a/sub/package.json" \
+        "@org/b|2|ISC|/node_modules/@org/b/package.json" "c|3|MIT|/node_modules/@org/b/node_modules/c/package.json" \
+        "app|0||/package.json" > syft.json
+    collect npm
+    [ "$(jq -c '[.[]|[.name,.texts]]' out.json)" = '[["@org/b",["text b"]],["a",["text a","text bundled"]],["c",["text c"]]]' ]
+}
+
+@test "a link that leads out of the folder is not read" {
+    mkdir -p root/node_modules/a
+    echo secret > outside
+    ln -s "${PWD}/outside" root/node_modules/a/LICENSE
+    syft "a|1|MIT|/node_modules/a/package.json" > syft.json
+    collect npm
+    [ "$(jq -c '.[0].texts' out.json)" = '[]' ]
+}
+
+@test "python: texts from the package's folder and its list of files; the application itself is left out" {
+    mkdir -p root/sp/a-1.dist-info/licenses root/sp/a/vendored root/sp/app-1.dist-info root/src/app.egg-info
+    echo 'text a' > root/sp/a-1.dist-info/licenses/AUTHORS
+    echo 'text vendored' > root/sp/a/vendored/LICENSE
+    printf 'a/vendored/LICENSE,sha256=x,1\na/code.py,,\n../../outside/LICENSE,,\n' > root/sp/a-1.dist-info/RECORD
+    printf 'Name: a\nClassifier: License :: OSI Approved\nClassifier: License :: OSI Approved :: MIT License\n\nbody\n' > root/sp/a-1.dist-info/METADATA
+    echo '{"url": "file:///srv", "dir_info": {}}' > root/sp/app-1.dist-info/direct_url.json
+    syft "a|1|sha256:0123|/sp/a-1.dist-info/METADATA" "app|1||/sp/app-1.dist-info/METADATA" "app|1||/src/app.egg-info/PKG-INFO" > syft.json
+    collect python
+    [ "$(jq -c '[.[]|[.name,.licenses,.texts]]' out.json)" = '[["a",["MIT License"],["text a","text vendored"]]]' ]
+}
+
+@test "java: the name comes from the folder, several licenses are a choice, the description helps out" {
+    mkdir -p root/org.a root/org.b
+    python3 -c 'import zipfile
+for p in ("root/org.a/lib-x-1.2.jar", "root/org.b/other-3.jar"):
+    z = zipfile.ZipFile(p, "w"); z.writestr("META-INF/LICENSE", "text " + p[9]); z.writestr("a/License.class", "no"); z.close()'
+    echo '<project xmlns="http://maven.apache.org/POM/4.0.0"><licenses><license><name>The Apache License</name></license></licenses></project>' > root/org.b/other-3.pom
+    syft "x|9|EPL-2.0;GPL-2.0-only|/org.a/lib-x-1.2.jar" "other|3||/org.b/other-3.jar" > syft.json
+    collect gradle
+    [ "$(jq -c '[.[]|[.name,.version,.licenses,.texts]]' out.json)" = \
+        '[["org.a:lib-x","1.2",["EPL-2.0 OR GPL-2.0-only"],["text a"]],["org.b:other","3",["The Apache License"],["text b"]]]' ]
+}
+
+@test "a folder without a package is an error, not an empty list" {
+    mkdir root
+    echo '{"artifacts": []}' > syft.json
+    run -2 collect npm
+    [[ "${output}" == *"no npm package found"* ]]
+    [ ! -e out.json ]
+}
+
+# ---- check
+
+@test "the GPL and the AGPL are refused, as an expression and in words" {
+    for license in GPL-3.0-only GPL-2.0-or-later AGPL-3.0 'MIT AND GPL-3.0-only' 'GPL-2.0 OR AGPL-3.0' \
+        '(MIT OR ISC) AND GPL-3.0' GPLv3 'GNU General Public License v3 (GPLv3)' 'GNU Affero General Public License v3' \
+        'GPL (>= 2)'; do
+        echo "${license}"
+        [ "$(judged "${license}")" = 1 ]
     done
 }
 
-build() {
-    python3 "${TOOL}" build --report "${1}" --current "${2:-current.md}" --name "Some Project" \
-        --url https://example.org/project --output "${3:-new.md}"
+@test "a choice, a linking exception, the LGPL and other licenses are not refused" {
+    for license in MIT 'BSD-3-Clause OR GPL-2.0' '(BSD-3-Clause OR GPL-2.0)' 'EPL-2.0 OR GPL-2.0-only WITH Classpath-exception-2.0' \
+        'GPL-2.0-only WITH Classpath-exception-2.0' LGPL-3.0-or-later LGPLv3 'GNU Lesser General Public License v3 or later' \
+        'MIT AND (Apache-2.0 OR GPL-3.0)' 'The Apache License, Version 2.0'; do
+        echo "${license}"
+        [ "$(judged "${license}")" = 0 ]
+    done
 }
 
-@test "the file names the project, the report's date and revision, and every component" {
-    build report.md
+@test "a refused package is named; with a reason in the list of accepted ones it passes" {
+    packages "bad|1.0|GPL-3.0-only|" "good|1.0|MIT|" > two.json
+    run -1 python3 "${TOOL}" check --accepted accepted two.json
+    [[ "${output}" == *"- bad 1.0 (npm): GPL-3.0-only"* ]]
+    [[ "${output}" != *"good"* ]]
+    printf '# looked at\nbad only a command line tool\n' > accepted
+    run -0 python3 "${TOOL}" check --accepted accepted two.json
+    echo bad > accepted
+    run -2 python3 "${TOOL}" check --accepted accepted two.json
+    [[ "${output}" == *"has no reason"* ]]
+}
+
+@test "a package without a known license is named and does not fail the scan" {
+    packages "odd|1.0||" > odd.json
+    run -0 python3 "${TOOL}" check odd.json
+    [[ "${output}" == *"License not known (1):"*"- odd 1.0 (npm): unknown"* ]]
+}
+
+# ---- build and compare
+
+@test "the file names the project and every package, and gives each text once" {
+    packages "pkg-c|3|MIT|MIT   text" > more.json
+    python3 "${TOOL}" build --current current.md --name "Some Project" --url https://example.org/project --output new.md packages.json more.json
     [ "$(head -1 new.md)" = "# Third-party licenses of Some Project" ]
     grep -qF '[Some Project](https://example.org/project)' new.md
-    grep -qF 'FOSSA report of 2026-12-17, revision 1111111.' new.md
-    grep -qF '### [pkg-a (1.0)]' new.md
-    grep -qF '### [@org/pkg-b (2.0)]' new.md
-    [ "$(grep -c 'Copyright (c) Somebody' new.md)" -eq 2 ]
-    run ! grep -F 'raw.git' new.md
+    grep -qF '| [pkg-a](https://example.org/) | 1.0 | npm | MIT |' new.md
+    grep -qF '| [@org/pkg-b](https://example.org/) | 2.0 | npm | ISC |' new.md
+    [ "$(grep -cE '^MIT +text$' new.md)" -eq 1 ]
+    grep -qxF 'Of pkg-a 1.0, pkg-c 3' new.md
+}
+
+@test "every link to a text leads to its heading" {
+    build packages.json
+    [ "$(grep -oE '#text-[0-9a-f]+' new.md | sort -u)" = "$(grep -E '^### Text ' new.md | sed 's/^### Text /#text-/' | sort -u)" ]
+}
+
+@test "a text can't end its block or add a heading or a link to the page" {
+    packages $'evil|1|MIT|a\n~~~\n~~~~~\n# heading' > evil.json
+    build evil.json
+    grep -qxF '~~~~~~text' new.md
+    [ "$(grep -cxF '~~~~~~' new.md)" -eq 1 ]
 }
 
 @test "the part maintained by hand survives, however often the file is generated" {
-    build report.md
+    build packages.json
     grep -qxF 'by hand: & \1 $x' new.md
-    build report.md new.md again.md
+    build packages.json new.md again.md
     cmp new.md again.md
 }
 
-@test "e-mail addresses are left out, names of authors stay" {
-    build report.md
-    run ! grep -F '@example.org' new.md
-    [ "$(grep -c '^\*\*Authors\*\*: Jane Doe$' new.md)" -eq 2 ]
-    [ "$(grep -c '^\*\*Authors' new.md)" -eq 2 ]
-}
-
-@test "another date and revision are no difference" {
-    build report.md
-    report 12/18/26 2222222 "pkg-a (1.0)|MIT" "@org/pkg-b (2.0)|ISC" > later.md
-    build later.md current.md later-file.md
-    run ! cmp new.md later-file.md
-    run -0 python3 "${TOOL}" compare new.md later-file.md
+@test "the same packages in another order give the same file" {
+    build packages.json
+    jq -c reverse packages.json > reverse.json
+    build reverse.json current.md other.md
+    run -0 python3 "${TOOL}" compare new.md other.md
     [ -z "${output}" ]
 }
 
-@test "added and removed components and other licenses are named" {
-    build report.md
-    report 12/18/26 2222222 "pkg-a (1.0)|GPL-3.0-only" "pkg-c (3.0)|MIT" > later.md
-    build later.md current.md later-file.md
-    run -1 python3 "${TOOL}" compare new.md later-file.md
-    [[ "${output}" == *"- pkg-c (3.0): MIT"* ]]
-    [[ "${output}" == *"Removed (1):"*"- @org/pkg-b (2.0): ISC"* ]]
-    [[ "${output}" == *"- pkg-a (1.0): MIT -> GPL-3.0-only"* ]]
+@test "added and removed packages and other licenses are named" {
+    build packages.json
+    packages "pkg-a|1.0|GPL-3.0-only|MIT text" "pkg-c|3.0|MIT|" > later.json
+    build later.json current.md later.md
+    run -1 python3 "${TOOL}" compare new.md later.md
+    [[ "${output}" == *"- pkg-c 3.0 (npm): MIT"* ]]
+    [[ "${output}" == *"Removed (1):"*"- @org/pkg-b 2.0 (npm): ISC"* ]]
+    [[ "${output}" == *"- pkg-a 1.0 (npm): MIT -> GPL-3.0-only"* ]]
 }
 
 @test "a changed text alone is a difference too" {
-    build report.md
-    sed 's/Copyright (c) Somebody/Copyright (c) Somebody Else/' new.md > other.md
+    build packages.json
+    sed 's/^MIT text/MIT text, changed/' new.md > other.md
     run -1 python3 "${TOOL}" compare new.md other.md
     [[ "${output}" == *"a text or a detail differs"* ]]
 }
 
-# refused <text in the error>: nothing was written, the output is as it was
-refused() {
+@test "no package, a broken file or a current file without the part by hand: nothing is written" {
     echo untouched > new.md
-    run -2 build report.md "${2:-current.md}"
-    echo "${output}"
-    [[ "${output}" == *"$1"* ]]
+    echo '[]' > none.json
+    run -2 build none.json
+    head -c 40 packages.json > cut.json
+    run -2 build cut.json
+    echo 'no markers' > without.md
+    run -2 build packages.json without.md
+    [[ "${output}" == *"MANUAL markers"* ]]
     [ "$(cat new.md)" = untouched ]
 }
 
-# anchors: GitHub's anchors of the headings of the markdown on stdin, in order
-anchors() {
-    python3 -c 'import sys; sys.path.insert(0, sys.argv[1]); import third_party_licenses as t; print("\n".join(a for _, a in t.headings(sys.stdin.read())))' "${ROOT}/.github/scripts"
-}
-
-# dangling <file>: the links of the file to an anchor that no heading has
-dangling() {
-    python3 -c 'import sys; sys.path.insert(0, sys.argv[1]); import third_party_licenses as t
-text = open(sys.argv[2], encoding="utf-8").read()
-names = {a for _, a in t.headings(text)}
-print("\n".join(l for l in t.links(text) if l not in names))' "${ROOT}/.github/scripts" "$1"
-}
-
-@test "a heading's anchor is GitHub's: ' : ' leaves two dashes, @scope/name, dots and marks go" {
-    run -0 anchors <<'EOF'
-### [Flink : Annotations (1.20.4)](https://flink.apache.org/)
-### [@babel/runtime (7.29.2)](https://babel.dev/)
-### [Jackson datatype: JSR310 (2.18.2)](https://example.org/)
-### snake_case _emph_ `code` and *star*
-### Notice File(s)
-## Python packages a Dockerfile installs ##
-EOF
-    [ "${output}" = "flink--annotations-1204
-babelruntime-7292
-jackson-datatype-jsr310-2182
-snake_case-emph-code-and-star
-notice-files
-python-packages-a-dockerfile-installs" ]
-}
-
-@test "a repeated heading gets -1, -2 appended, and an anchor taken already is not given twice" {
-    run -0 anchors <<'EOF'
-### Package Info
-### Package Info
-### Package Info-1
-### Package Info
-EOF
-    [ "${output}" = "package-info
-package-info-1
-package-info-1-1
-package-info-2" ]
-}
-
-@test "a heading inside a code block is no heading" {
-    run -0 anchors <<'EOF'
-## Licenses
-```
-## Licenses
-```
-    ## indented
-## Licenses
-EOF
-    [ "${output}" = "licenses
-licenses-1" ]
-}
-
-@test "every link of the generated table leads to its component's heading, also for repeated names" {
-    report 12/17/26 1111111 "Flink : Annotations (1.20.4)|Apache-2.0" "@org/pkg-b (2.0)|ISC" \
-        "Declared Licenses (1.0)|MIT" "pkg.dots (1.2.3)|MIT" > report.md
-    build report.md
-    grep -qxF '**[Flink : Annotations (1.20.4)](#flink--annotations-1204)**|Apache-2.0|-' new.md
-    grep -qxF '**[@org/pkg-b (2.0)](#orgpkg-b-20)**|ISC|-' new.md
-    # the component's heading comes after two "#### Declared Licenses"
-    grep -qxF '**[Declared Licenses (1.0)](#declared-licenses-10)**|MIT|-' new.md
-    grep -qxF '**[pkg.dots (1.2.3)](#pkgdots-123)**|MIT|-' new.md
-    run -0 dangling new.md
-    [ -z "${output}" ]
-}
-
-@test "a table row whose component has no heading writes no file" {
-    report 12/17/26 1111111 "pkg-a (1.0)|MIT" | sed 's/^### \[pkg-a (1.0)\]/### [pkg-a (1.1)]/' > report.md
-    refused 'has no heading'
-}
-
-@test "an empty report writes no file" {
-    : > report.md
-    refused 'no single section'
-}
-
-@test "a report without components writes no file" {
-    report 12/17/26 1111111 > report.md
-    refused 'names no component'
-}
-
-@test "a report that is cut off writes no file" {
-    head -n -8 report.md > cut.md && mv cut.md report.md
-    refused 'it is incomplete'
-}
-
-@test "a current file without the part by hand is refused, so it can't get lost" {
-    echo 'no markers' > without.md
-    refused 'MANUAL markers' without.md
-}
-
-@test "the committed file has the part by hand, and every link of it leads somewhere" {
-    run -0 python3 "${TOOL}" compare "${FILE}" "${FILE}"
-    build report.md "${FILE}"
-    run -0 dangling "${FILE}"
-    [ -z "${output}" ]
-}
-
-@test "the license files are there" {
+@test "the committed file has the part by hand, and the license files are there" {
+    build packages.json "${FILE}"
     for f in LICENSE NOTICE THIRD-PARTY-LICENSES.md; do [ -s "${ROOT}/${f}" ]; done
 }

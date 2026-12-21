@@ -13,207 +13,396 @@
 # WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 # See the License for the specific language governing permissions and
 # limitations under the License.
-#
-"""Turns FOSSA's attribution report (markdown) into THIRD-PARTY-LICENSES.md.
+"""Makes THIRD-PARTY-LICENSES.md, without a key or an account.
 
-The file has two parts. The one between the MANUAL markers is maintained by
-hand and is carried over as it is; the rest is generated. Nothing here knows
-the repository: its name and address are arguments.
-
-  build    write the file from a report and the file as it is now
-  compare  exit 0 when two files say the same, 1 when they differ in more than
-           the date and the revision; prints what differs, as markdown
-
-The table's links lead to the headings by GitHub's rule for heading anchors,
-not by the report's (#1589).
+  collect  the packages that syft found below a folder, as JSON, with their
+           licenses and the license files they bring along
+  build    write THIRD-PARTY-LICENSES.md from such JSON files. The part between
+           the MANUAL markers is maintained by hand and is carried over as it is
+  compare  exit 0 when two files are the same, else 1; prints the packages that
+           differ, as markdown
+  check    exit 1 when a package may only be used under the GPL or the AGPL and
+           is not in the list of accepted ones; names packages whose license is
+           not known
 
 Every error exits 2 and writes nothing. Python's standard library only.
 """
 import argparse
+import email.parser
+import hashlib
+import json
 import os
 import re
 import sys
+import zipfile
+from xml.etree import ElementTree
+from urllib.parse import quote
 
 BEGIN = '<!-- MANUAL BEGIN: maintained by hand, kept by the generator -->'
 END = '<!-- MANUAL END -->'
-DEPENDENCIES = '\n## Dependencies\n'
-FIRST_PARTY = '\n## First Party Licenses\n'
-STAMP = re.compile(r'^Generated from the FOSSA report of .*$', re.M)
-ROW = re.compile(r'^\*\*\[(.+)\]\(#[^)]*\)\*\*\|(.*?)\|.*$', re.M)
-COMPONENT = re.compile(r'^### \[', re.M)
-FENCE = re.compile(r'^ {0,3}(```|~~~)')
-HEADING = re.compile(r'^ {0,3}(#{1,6})[ \t]+(.*?)(?:[ \t]+#+)?[ \t]*$')
-LINK = re.compile(r'\]\(#([^)\s]*)\)')
+UNKNOWN = 'unknown'
+ROW = re.compile(r'^\| \[([^\]]+)\]\([^)]*\) \| ([^|]*) \| (\w+) \| ([^|]*) \|', re.M)
+# LICENSE, LICENSE.txt, LICENSE-MIT, COPYING.LESSER, NOTICE.md, jquery.LICENSE.txt, but no license.js
+LICENSE_FILE = re.compile(r'^(.*[-_.])?(licen[cs]es?|copying|notices?|copyright)([-_.].*)?$', re.I)
+CODE = re.compile(r'\.(js|cjs|mjs|jsx|ts|tsx|map|json|py|pyc|pyi|class|java|html?|css|svg|png|xml|so|sh|ya?ml)$', re.I)
+LARGEST = 2_000_000
+# An npm package lies directly in node_modules; a package.json deeper inside it is not one
+NPM = re.compile(r'(?:^|/)node_modules/(?:@[^/]+/)?[^/]+$')
+KINDS = {'npm': 'npm', 'python': 'python', 'gradle': 'java'}
 
 
-class ReportError(Exception):
+class LicenseError(Exception):
     pass
 
 
-def components(text):
-    """The table of a report or of the file: {'name (version)': licences}"""
-    return dict(ROW.findall(text))
+# ---- collect
+
+def decode(data):
+    text = data.decode('utf-8', 'replace').replace('\r\n', '\n').replace('\r', '\n').lstrip('\ufeff')
+    text = re.sub(r'[\x00-\x08\x0b-\x1f\x7f]', '', text)
+    return '\n'.join(line.rstrip() for line in text.split('\n')).strip('\n')
 
 
-def slug(heading):
-    """GitHub's anchor of a heading's text: the text as it shows (links,
-    emphasis and code marks gone), lower case, every character that is no
-    letter, digit, '_', '-' or space removed, and each space a '-'."""
-    text = re.sub(r'!?\[([^\]]*)\]\([^)]*\)', r'\1', heading)
-    text = re.sub(r'<[^>]+>', '', text)
-    text = re.sub(r'[`*]|(?<!\w)_|_(?!\w)', '', text)
-    return re.sub(r'[^\w\- ]', '', text.lower()).replace(' ', '-')
+def is_license_file(name):
+    return bool(LICENSE_FILE.match(name)) and not CODE.search(name)
 
 
-def headings(text):
-    """[(heading text, anchor)] in their order, outside code; a repeated anchor
-    gets -1, -2, ... appended as GitHub does"""
-    found, used, fenced = [], {}, None
-    for line in text.split('\n'):
-        fence = FENCE.match(line)
-        if fence:
-            if fenced is None:
-                fenced = fence[1]
-            elif fence[1] == fenced:
-                fenced = None
-            continue
-        match = None if fenced else HEADING.match(line)
-        if not match:
-            continue
-        base = anchor = slug(match[2])
-        while anchor in used:
-            used[base] += 1
-            anchor = f'{base}-{used[base]}'
-        used[anchor] = 0
-        found.append((match[2], anchor))
-    return found
+def read_below(root, path):
+    """A file's text, None when it is no file of a sensible size below the root (a link can lead out)"""
+    real = os.path.realpath(path)
+    if not real.startswith(os.path.realpath(root) + os.sep) or not os.path.isfile(real) or os.path.getsize(real) > LARGEST:
+        return None
+    with open(real, 'rb') as file:
+        return decode(file.read())
 
 
-def links(text):
-    """The anchors that the links of the text outside code lead to"""
-    found, fenced = [], None
-    for line in text.split('\n'):
-        fence = FENCE.match(line)
-        if fence:
-            fenced = fence[1] if fenced is None else (None if fence[1] == fenced else fenced)
-            continue
-        if not fenced and not line.startswith(('    ', '\t')):
-            found += LINK.findall(line)
-    return found
+def license_files(folder):
+    for base, folders, files in os.walk(folder):
+        folders[:] = sorted(f for f in folders if f != 'node_modules')
+        for name in sorted(files):
+            # Python: dist-info/licenses/ holds license files of any name
+            if is_license_file(name) or os.path.basename(base) == 'licenses' and not CODE.search(name):
+                yield os.path.join(base, name)
 
 
-def with_anchors(text):
-    """The table's links rewritten to the anchors of their component headings"""
-    targets = {}
-    for heading, anchor in headings(text):
-        name = re.match(r'^\[(.+)\]\([^)]*\)$', heading)
-        if name:
-            targets.setdefault(name[1], []).append(anchor)
-
-    def row(match):
-        anchors = targets.get(match[2])
-        if not anchors:
-            raise ReportError(f'the table names "{match[2]}", which has no heading')
-        return f'{match[1]}#{anchors.pop(0)}{match[3]}'
-    return re.sub(r'^(\*\*\[(.+)\]\()#[^)]*(\)\*\*\|)', row, text, flags=re.M)
+def python_files(info):
+    """The license files in the package's dist-info, and those among its other files"""
+    yield from license_files(info)
+    record = os.path.join(info, 'RECORD')
+    if os.path.isfile(record):
+        with open(record, encoding='utf-8', errors='replace') as file:
+            for line in file:
+                path = line.rsplit(',', 2)[0].strip('"')
+                if is_license_file(os.path.basename(path)) and '.dist-info/' not in path:
+                    yield os.path.join(os.path.dirname(info), path)
 
 
-def check(report):
-    """A report that is empty or cut off must not become a file"""
-    for heading in (FIRST_PARTY, DEPENDENCIES):
-        if report.count(heading) != 1:
-            raise ReportError(f'the report has no single section "{heading.strip()}"')
-    table, described = len(ROW.findall(report)), len(COMPONENT.findall(report))
-    if not table:
-        raise ReportError('the report names no component')
-    if table != described:
-        raise ReportError(f'the report lists {table} components and describes {described}: it is incomplete')
+def python_licenses(info):
+    """What the package says itself, for a license that syft doesn't recognize"""
+    for name in ('METADATA', 'PKG-INFO'):
+        path = os.path.join(info, name)
+        if os.path.isfile(path):
+            with open(path, encoding='utf-8', errors='replace') as file:
+                classifiers = email.parser.HeaderParser().parse(file).get_all('Classifier', [])
+            return [c.split(' :: ')[-1] for c in classifiers if c.startswith('License :: ') and c != 'License :: OSI Approved']
+    return []
 
 
-def without_addresses(report):
-    """Package registries give the e-mail addresses of maintainers. They are
-    no copyright notices, and they change without a new version."""
-    def authors(match):
-        names = [n.strip() for n in match[1].split(',')]
-        names = [n for n in names if n and '@' not in n]
-        return f'**Authors**: {", ".join(names)}\n' if names else ''
-    return re.sub(r'^\*\*Authors\*\*: (.*)\n', authors, report, flags=re.M)
+def jar_texts(path):
+    with zipfile.ZipFile(path) as jar:
+        for item in sorted(jar.infolist(), key=lambda i: i.filename):
+            if not item.is_dir() and item.file_size <= LARGEST and is_license_file(os.path.basename(item.filename)):
+                yield decode(jar.read(item))
+
+
+def pom_licenses(path):
+    """The licenses that a Maven package's own description names"""
+    if not os.path.isfile(path):
+        return []
+    names = ElementTree.parse(path).getroot().findall('{*}licenses/{*}license/{*}name')
+    return [' '.join(n.text.split()) for n in names if n.text and n.text.strip()]
+
+
+def named(licenses):
+    """The licenses of a syft package. It gives a text that it doesn't recognize as a checksum."""
+    found = [' '.join((entry.get('spdxExpression') or entry.get('value') or '').split()).strip('"') for entry in licenses]
+    return [f for f in dict.fromkeys(found) if f and not f.startswith('sha256:') and len(f) <= 200]
+
+
+def collect(kind, syft, root):
+    found, own = {}, set()
+    for package in syft['artifacts']:
+        name, version = package['name'], package['version']
+        path = package['locations'][0]['path'].lstrip('/')
+        folder = os.path.join(root, os.path.dirname(path))
+        licenses = named(package['licenses'])
+        if kind == 'npm':
+            if not NPM.search(os.path.dirname(path)):
+                continue
+            url = f'https://www.npmjs.com/package/{name}/v/{quote(version)}'
+            texts = [read_below(root, f) for f in license_files(folder)]
+        elif kind == 'python':
+            # Installed from a folder: the application itself
+            direct = read_below(root, os.path.join(folder, 'direct_url.json'))
+            if direct and json.loads(direct).get('url', '').startswith('file:'):
+                own.add(name)
+            url = f'https://pypi.org/project/{quote(name)}/{quote(version)}/'
+            texts = [read_below(root, f) for f in python_files(folder)]
+            licenses = licenses or python_licenses(folder)
+        else:
+            # runtime-jars.gradle wrote <group>/<name>-<version>.jar. A package inside a jar is part of that jar.
+            if package['metadata'].get('virtualPath', '/' + path).lstrip('/') != path:
+                continue
+            group, jar = path.split('/')[-2:]
+            name, version = re.match(r'(.+?)-(\d.*)\.jar$', jar).groups()
+            url = f'https://central.sonatype.com/artifact/{group}/{name}/{quote(version)}'
+            name = f'{group}:{name}'
+            texts = list(jar_texts(os.path.join(root, path)))
+            licenses = licenses or pom_licenses(os.path.join(root, path[:-len('.jar')] + '.pom'))
+            # A Maven package that names several licenses leaves the choice
+            licenses = [' OR '.join(f'({x})' if ' ' in x else x for x in licenses)] if len(licenses) > 1 else licenses
+        entry = found.setdefault((name, version), {
+            'type': KINDS[kind], 'name': name, 'version': version, 'url': url, 'licenses': [], 'texts': []})
+        entry['licenses'] = list(dict.fromkeys(entry['licenses'] + licenses))
+        entry['texts'] = list(dict.fromkeys(entry['texts'] + [t for t in texts if t]))
+    packages = [p for key, p in sorted(found.items()) if key[0] not in own]
+    if not packages:
+        raise LicenseError(f'no {kind} package found')
+    return packages
+
+
+# ---- check
+
+def tokens(expression):
+    return re.findall(r'\(|\)|[^\s()]+', expression)
+
+
+def only_gpl(license_):
+    """Whether the license leaves no choice but the GPL or the AGPL. The LGPL, and
+    the GPL with an exception (WITH), let an application use the package."""
+    words = tokens(license_)
+    spdx = re.compile(r'^[A-Za-z0-9.+:-]+$')
+    if not all(w in '()' or spdx.match(w) for w in words) or not is_expression(words):
+        # Free text such as "GNU General Public License v3 (GPLv3)"
+        return bool(re.search(r'\bA?GPL|\bGNU (Affero )?General Public', license_, re.I)) and \
+            not re.search(r'lesser|library|exception', license_, re.I)
+    position = 0
+
+    def either():
+        nonlocal position
+        result = both()
+        while position < len(words) and words[position].upper() == 'OR':
+            position += 1
+            result = both() and result
+        return result
+
+    def both():
+        nonlocal position
+        result = single()
+        while position < len(words) and words[position].upper() == 'AND':
+            position += 1
+            result = single() or result
+        return result
+
+    def single():
+        nonlocal position
+        word = words[position]
+        position += 1
+        if word == '(':
+            result = either()
+            position += 1
+            return result
+        if position < len(words) and words[position].upper() == 'WITH':
+            position += 2
+            return False
+        return bool(re.match(r'A?GPL', word, re.I))
+    return either()
+
+
+def is_expression(words):
+    """Licenses joined by AND, OR and WITH, with matching parentheses"""
+    depth, operand = 0, False
+    for word in words:
+        if word == '(':
+            if operand:
+                return False
+            depth += 1
+        elif word == ')':
+            if not operand or not depth:
+                return False
+            depth -= 1
+        elif word.upper() in ('AND', 'OR', 'WITH'):
+            if not operand:
+                return False
+            operand = False
+        elif operand:
+            return False
+        else:
+            operand = True
+    return operand and depth == 0
+
+
+def check(packages, accepted):
+    """(packages under the GPL or AGPL only, packages without a known license), without the accepted ones"""
+    rest = [p for p in packages if p['name'] not in accepted]
+    return ([p for p in rest if any(only_gpl(x) for x in p['licenses'])],
+            [p for p in rest if not p['licenses']])
+
+
+def read_accepted(path):
+    """Lines "<package> <reason>"; a reason is needed"""
+    accepted = {}
+    if path and os.path.exists(path):
+        for number, line in enumerate(read(path).splitlines(), 1):
+            if line.strip() and not line.startswith('#'):
+                name, _, reason = line.strip().partition(' ')
+                if not reason.strip():
+                    raise LicenseError(f'{path}:{number}: "{name}" has no reason')
+                accepted[name] = reason.strip()
+    return accepted
+
+
+# ---- build
+
+def cell(text):
+    return re.sub(r'([\\|\[\]<>`*_])', r'\\\1', text) if text else UNKNOWN
+
+
+def fenced(text):
+    longest = max((len(run) for run in re.findall(r'~{3,}', text)), default=2)
+    fence = '~' * max(3, longest + 1)
+    return f'{fence}text\n{text}\n{fence}'
 
 
 def manual_part(current):
     if current.count(BEGIN) != 1 or current.count(END) != 1 or current.index(BEGIN) > current.index(END):
-        raise ReportError('the current file has no part between the MANUAL markers')
+        raise LicenseError('the current file has no part between the MANUAL markers')
     return current[current.index(BEGIN):current.index(END) + len(END)]
 
 
-def build(report, current, name, url):
-    report = report.replace('\r\n', '\n')
-    check(report)
-    stamp = re.search(r'^(\d\d)/(\d\d)/(\d\d) \| ([0-9a-f]{7,40})\s*$', report, re.M)
-    if not stamp:
-        raise ReportError('the report names no date and revision')
-    month, day, year, revision = stamp.groups()
-    body = without_addresses(report[report.index(FIRST_PARTY):]).strip()
-    body = '\n'.join(line.rstrip() for line in body.split('\n'))
-    return with_anchors(f'# Third-party licenses of {name}\n\n'
-            f'The third-party software that [{name}]({url}) uses or distributes, with its copyright notices and '
-            'license texts.\n\n'
-            f'Generated from the FOSSA report of 20{year}-{month}-{day}, revision {revision}. '
-            'Change only the part between the two MANUAL markers by hand.\n\n'
-            f'{manual_part(current)}\n\n{body}\n')
+def merge(lists):
+    merged = {}
+    for package in (p for packages in lists for p in packages):
+        entry = merged.setdefault((package['name'].lower(), package['name'], package['version'], package['type']),
+                                  {**package, 'licenses': [], 'texts': []})
+        for key in ('licenses', 'texts'):
+            entry[key] = list(dict.fromkeys(entry[key] + package[key]))
+    return [merged[key] for key in sorted(merged)]
 
+
+def build(packages, current, name, url):
+    if not packages:
+        raise LicenseError('there is no package')
+    rows, texts = [], {}
+    for package in packages:
+        marks = []
+        for text in package['texts']:
+            # The same text once, whatever its spaces and line breaks
+            mark = hashlib.sha256(' '.join(text.split()).encode()).hexdigest()[:10]
+            texts.setdefault(mark, (text, []))[1].append(f"{package['name']} {package['version']}")
+            if mark not in marks:
+                marks.append(mark)
+        licenses = [f'({x})' if len(package['licenses']) > 1 and ' OR ' in x else x for x in package['licenses']]
+        rows.append(f"| [{package['name']}]({package['url']}) | {cell(package['version'])} | {package['type']} | "
+                    f"{cell(' AND '.join(licenses))} | "
+                    f"{' '.join(f'[{m}](#text-{m})' for m in marks) or 'none in the package'} |")
+    sections = [f"### Text {mark}\n\nOf {', '.join(sorted(set(users)))}\n\n{fenced(text)}"
+                for mark, (text, users) in sorted(texts.items(), key=lambda t: (t[1][1][0].lower(), t[0]))]
+    return '\n'.join([
+        f'# Third-party licenses of {name}', '',
+        f'The third-party packages that [{name}]({url}) uses or distributes, with their licenses and the copyright '
+        'notices and license texts that they bring along.', '',
+        'Generated by the license scan (`.github/workflows/license-scan.yaml`) with syft. '
+        'Change only the part between the two MANUAL markers by hand.', '',
+        manual_part(current), '',
+        '## Packages', '',
+        f'{len(packages)} packages. The last column leads to the texts.', '',
+        '| Package | Version | Type | License | Texts |', '|---|---|---|---|---|', *rows, '',
+        '## License texts', '', '\n\n'.join(sections) or 'The packages bring none along.', ''])
+
+
+# ---- compare
 
 def difference(old, new):
-    """Markdown lines on what differs, or None when only the stamp does"""
-    if STAMP.sub('', old) == STAMP.sub('', new):
+    """Markdown on what differs, or None"""
+    if old == new:
         return None
-    before, after = components(old), components(new)
+
+    def table(text):
+        return {f'{n} {v} ({t})': l for n, v, t, l in ROW.findall(text)}
+    before, after = table(old), table(new)
     lines = []
-    for title, names in (('Added', sorted(after.keys() - before.keys())),
-                         ('Removed', sorted(before.keys() - after.keys()))):
+    for title, names, source in (('Added', after.keys() - before.keys(), after),
+                                 ('Removed', before.keys() - after.keys(), before)):
         if names:
-            lines += [f'{title} ({len(names)}):', '']
-            lines += [f'- {n}: {(after if title == "Added" else before)[n]}' for n in names] + ['']
+            lines += [f'{title} ({len(names)}):', '', *(f'- {n}: {source[n]}' for n in sorted(names)), '']
     changed = sorted(n for n in before.keys() & after.keys() if before[n] != after[n])
     if changed:
-        lines += [f'Other license ({len(changed)}):', '']
-        lines += [f'- {n}: {before[n]} -> {after[n]}' for n in changed] + ['']
-    return lines or ['The same components with the same licenses; a text or a detail differs.']
+        lines += [f'Other license ({len(changed)}):', '', *(f'- {n}: {before[n]} -> {after[n]}' for n in changed), '']
+    return '\n'.join(lines).rstrip() or 'The same packages with the same licenses; a text or a detail differs.'
 
+
+# ---- command line
 
 def read(path):
     with open(path, encoding='utf-8', newline='') as file:
         return file.read()
 
 
+def write(path, text):
+    with open(path + '.tmp', 'w', encoding='utf-8', newline='') as file:
+        file.write(text)
+    os.replace(path + '.tmp', path)
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__.split('\n')[0])
     commands = parser.add_subparsers(dest='command', required=True)
+    one = commands.add_parser('collect')
+    one.add_argument('--kind', required=True, choices=KINDS)
+    one.add_argument('--syft', required=True, help="syft's JSON of the folder")
+    one.add_argument('--root', required=True, help='the folder')
+    one.add_argument('--output', required=True)
     make = commands.add_parser('build')
-    make.add_argument('--report', required=True)
     make.add_argument('--current', required=True, help='the file as it is now, for the part maintained by hand')
     make.add_argument('--name', required=True, help='the name of the project')
     make.add_argument('--url', required=True, help='the address of the project')
     make.add_argument('--output', required=True)
+    make.add_argument('packages', nargs='+', help='files that collect wrote')
     same = commands.add_parser('compare')
     same.add_argument('old')
     same.add_argument('new')
+    judge = commands.add_parser('check')
+    judge.add_argument('--accepted', help='lines "<package> <reason>"')
+    judge.add_argument('packages', nargs='+', help='files that collect wrote')
     args = parser.parse_args()
     try:
+        if args.command == 'collect':
+            packages = collect(args.kind, json.loads(read(args.syft)), args.root)
+            write(args.output, json.dumps(packages, indent=1))
+            print(f"{args.output}: {len(packages)} packages, {sum(not p['licenses'] for p in packages)} without a known "
+                  f"license, {sum(not p['texts'] for p in packages)} without a license text")
+            return 0
+        if args.command == 'compare':
+            lines = difference(read(args.old), read(args.new))
+            print(lines or '', end='\n' if lines else '')
+            return 1 if lines else 0
+        packages = merge(json.loads(read(path)) for path in args.packages)
         if args.command == 'build':
-            text = build(read(args.report), read(args.current), args.name, args.url)
-            with open(args.output + '.tmp', 'w', encoding='utf-8', newline='') as file:
-                file.write(text)
-            os.replace(args.output + '.tmp', args.output)
-            print(f'{args.output}: {len(components(text))} components')
+            write(args.output, build(packages, read(args.current), args.name, args.url))
+            print(f'{args.output}: {len(packages)} packages')
             return 0
-        lines = difference(read(args.old), read(args.new))
-        if lines is None:
-            return 0
-        print('\n'.join(lines).rstrip())
-        return 1
-    except (ReportError, OSError, UnicodeDecodeError) as error:
-        print(f'error: {error}', file=sys.stderr)
+        forbidden, unknown = check(packages, read_accepted(args.accepted))
+        for title, found in (('Under the GPL or the AGPL only', forbidden), ('License not known', unknown)):
+            if found:
+                print(f'{title} ({len(found)}):\n')
+                print('\n'.join(f"- {p['name']} {p['version']} ({p['type']}): "
+                                f"{' AND '.join(p['licenses']) or UNKNOWN}" for p in found) + '\n')
+        if not forbidden:
+            print(f'None of the {len(packages)} packages is under the GPL or the AGPL only, apart from accepted ones.')
+        return 1 if forbidden else 0
+    except (LicenseError, OSError, ValueError, KeyError, ElementTree.ParseError, zipfile.BadZipFile) as error:
+        print(f'error: {type(error).__name__}: {error}', file=sys.stderr)
         return 2
 
 

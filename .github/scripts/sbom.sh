@@ -15,21 +15,12 @@
 # limitations under the License.
 #
 # sbom.sh <what syft scans> <file>: writes a software bill of materials (SPDX as
-# JSON) with a pinned syft, and fails when it names no package. Examples of what
-# syft scans: dir:. , docker:<local image>, registry:<image:tag>.
+# JSON), and fails when it names no package. Examples of what syft scans:
+# dir:. , docker:<local image>, registry:<image:tag>.
 set -euo pipefail
 
-SYFT_VERSION=1.58.0
-SYFT_SHA256=8bf6b1b9f1cd0b9eaca595f8f4b45f5d2815850a5b0f78d31fac0023772d24e8
 source="${1:?usage: $0 <what syft scans> <file>}"
 file="${2:?usage: $0 <what syft scans> <file>}"
-tools="${RUNNER_TEMP:-$(mktemp -d)}"
 
-if [ ! -x "${tools}/syft" ]; then
-    sh "$(dirname "$0")/fetch-verified.sh" \
-        "https://github.com/anchore/syft/releases/download/v${SYFT_VERSION}/syft_${SYFT_VERSION}_linux_amd64.tar.gz" \
-        "${SYFT_SHA256}" "${tools}/syft.tar.gz"
-    tar -xzf "${tools}/syft.tar.gz" -C "${tools}" syft
-fi
-"${tools}/syft" scan "${source}" -q -o "spdx-json=${file}"
+bash "$(dirname "$0")/syft.sh" scan "${source}" -q -o "spdx-json=${file}"
 echo "$(jq -e '.packages | length | select(. > 1)' "${file}") packages"

@@ -14,15 +14,16 @@
 # limitations under the License.
 #
 
-# FOSSA license scan (fossa analyze + fossa test), as in IndustryFusion/DigitalTwin.
-# It runs every night, on release tags and on demand, not on every pull request.
-# To scan a pull request:
-#   gh workflow run license-scan.yaml -f ref=refs/pull/<n>/head
+# License scan of the third-party packages, with syft: no key, no account. It runs
+# every night, on release tags, on demand, and in pull requests that change it.
 #
-# The nightly run, and a manual one with -f update=true, also generate
-# THIRD-PARTY-LICENSES.md from FOSSA's report, open or update a pull request when
-# the file says something new, and write the SBOMs (sbom.yaml).
-# Needs the secret FOSSA_API_KEY: a full API key, a push-only one can't test.
+# It fails when a package may only be used under the GPL or the AGPL. A package
+# that was looked at and is fine gets a line "<package> <reason>" in
+# .github/licenses-accepted. It names packages without a known license.
+#
+# The nightly run, and a manual one with -f update=true, also open or update a
+# pull request when THIRD-PARTY-LICENSES.md is no longer up to date. To scan
+# another branch: gh workflow run license-scan.yaml --ref <branch>
 name: License scan
 
 on:
@@ -31,134 +32,65 @@ on:
   push:
     tags:
       - v*
+  pull_request:
+    paths:
+      - ".github/workflows/license-scan.yaml"
+      - ".github/workflows/sbom.yaml"
+      - ".github/scripts/**"
   workflow_dispatch:
     inputs:
-      ref:
-        description: Git ref to scan, e.g. main or refs/pull/<n>/head (default the selected branch)
-        type: string
-        required: false
-        default: ''
       update:
-        description: Propose a new THIRD-PARTY-LICENSES.md in a pull request, and write the SBOMs (not together with ref)
+        description: Propose a new THIRD-PARTY-LICENSES.md in a pull request
         type: boolean
         required: false
         default: false
 
 concurrency:
-  group: license-scan-${{ inputs.ref || github.ref }}
+  group: license-scan-${{ github.ref }}
   cancel-in-progress: true
 
 permissions:
   contents: read
 
 jobs:
-  fossa:
-    name: Licenses, FOSSA scan
-    runs-on: ubuntu-24.04
-    timeout-minutes: 90
-    env:
-      SCAN_REF: ${{ inputs.ref || github.ref }}
-      UPDATE: ${{ github.event_name == 'schedule' || inputs.update }}
-    steps:
-      - name: Check the FOSSA API key
-        env:
-          FOSSA_API_KEY: ${{ secrets.FOSSA_API_KEY }}
-        run: |
-          if [ -z "${FOSSA_API_KEY}" ]; then
-            echo "::error::The secret FOSSA_API_KEY is not set; the license scan cannot run."
-            exit 1
-          fi
-      # With update a job that may write follows. It works on the branch the
-      # workflow runs on, never on another ref such as a pull request's.
-      - name: Refuse update together with ref
-        if: inputs.update && inputs.ref != ''
-        run: |
-          echo "::error::update works on the branch the workflow runs on: leave ref empty."
-          exit 1
-      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
-        with:
-          ref: ${{ env.SCAN_REF }}
-          persist-credentials: false
-      - name: Name the FOSSA branch
-        id: branch
-        run: |
-          # refs/heads/main -> main, refs/tags/v1 -> v1, refs/pull/7/head -> pr-7
-          ref="${SCAN_REF#refs/heads/}"
-          ref="${ref#refs/tags/}"
-          ref="$(echo "${ref}" | sed -E 's#^refs/pull/([0-9]+)/.*#pr-\1#')"
-          echo "name=${ref}" >> "$GITHUB_OUTPUT"
-      # The action runs either analyze or, with run-tests, only test; and
-      # fossa test does not take --branch. So two steps, branch on analyze.
-      - name: FOSSA analyze
-        uses: fossas/fossa-action@v2.0.0
-        with:
-          api-key: ${{ secrets.FOSSA_API_KEY }}
-          branch: ${{ steps.branch.outputs.name }}
-      # As markdown: its JSON form needs a paid plan of FOSSA. Two reports of
-      # one commit are the same byte for byte.
-      - name: Third-party license report
-        if: env.UPDATE == 'true'
-        env:
-          FOSSA_API_KEY: ${{ secrets.FOSSA_API_KEY }}
-          FOSSA_VERSION: 3.24.0
-          FOSSA_SHA256: 315641f3c927037bf76e97ea983c6c3fc93951d38511e4fbf10adb00ec022f96
-        run: |
-          set -euo pipefail
-          sh .github/scripts/fetch-verified.sh \
-            "https://github.com/fossas/fossa-cli/releases/download/v${FOSSA_VERSION}/fossa_${FOSSA_VERSION}_linux_amd64.tar.gz" \
-            "${FOSSA_SHA256}" "$RUNNER_TEMP/fossa.tar.gz"
-          tar -xzf "$RUNNER_TEMP/fossa.tar.gz" -C "$RUNNER_TEMP" fossa
-          "$RUNNER_TEMP/fossa" report attribution --format markdown --timeout 3600 \
-            --with-telemetry-scope off > "$RUNNER_TEMP/report.md"
-      - name: Keep the report
-        if: env.UPDATE == 'true'
-        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
-        with:
-          name: third-party-license-report
-          path: ${{ runner.temp }}/report.md
-          if-no-files-found: error
-      - name: FOSSA test
-        uses: fossas/fossa-action@v2.0.0
-        with:
-          api-key: ${{ secrets.FOSSA_API_KEY }}
-          run-tests: true
-      - name: Say what failed
-        if: failure()
-        run: echo "::error title=Licenses, not a test::The FOSSA license scan failed. No test or build is affected."
+  # Also collects the licenses of the packages in the images, where they are built
+  sbom:
+    name: Licenses
+    uses: ./.github/workflows/sbom.yaml
+    permissions:
+      contents: read
 
-  # Generates the file without any right to write. It also runs when only
-  # fossa test failed: that judges licenses, the report is there before it.
-  third-party-file:
-    name: Licenses, generate THIRD-PARTY-LICENSES.md
-    needs: fossa
-    if: ${{ !cancelled() && (github.event_name == 'schedule' || inputs.update) && !inputs.ref }}
+  licenses:
+    name: Licenses, scan
+    needs: sbom
     runs-on: ubuntu-24.04
-    timeout-minutes: 15
+    timeout-minutes: 30
     outputs:
       changed: ${{ steps.compare.outputs.changed }}
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
         with:
           persist-credentials: false
-      - uses: actions/download-artifact@v4
-        with:
-          name: third-party-license-report
-          path: ${{ runner.temp }}
-      - name: Generate and compare
+      - name: Licenses of the npm packages
+        run: |
+          set -euo pipefail
+          mkdir -p "$RUNNER_TEMP/licenses"
+          bash .github/scripts/collect-licenses.sh npm backend "$RUNNER_TEMP/licenses/npm-backend.json"
+          bash .github/scripts/collect-licenses.sh npm frontend "$RUNNER_TEMP/licenses/npm-frontend.json"
+      - name: Generate THIRD-PARTY-LICENSES.md and compare
         id: compare
         run: |
           set -euo pipefail
           tool=.github/scripts/third_party_licenses.py
           file=THIRD-PARTY-LICENSES.md
           mkdir -p "$RUNNER_TEMP/new"
-          python3 "$tool" build --report "$RUNNER_TEMP/report.md" --current "$file" \
-            --name "IndustryFusion Fleet Manager 5.0" --url "${GITHUB_SERVER_URL}/${GITHUB_REPOSITORY}" \
-            --output "$RUNNER_TEMP/new/$file"
+          python3 "$tool" build --current "$file" --name "IndustryFusion Fleet Manager 5.0" \
+            --url "${GITHUB_SERVER_URL}/${GITHUB_REPOSITORY}" --output "$RUNNER_TEMP/new/$file" "$RUNNER_TEMP"/licenses/*.json
           status=0
           python3 "$tool" compare "$file" "$RUNNER_TEMP/new/$file" > "$RUNNER_TEMP/new/changes.md" || status=$?
           case "$status" in
             0) echo "changed=false" >> "$GITHUB_OUTPUT"; echo "$file is up to date" | tee -a "$GITHUB_STEP_SUMMARY" ;;
-            1) echo "changed=true" >> "$GITHUB_OUTPUT"; head -c 900000 "$RUNNER_TEMP/new/changes.md" >> "$GITHUB_STEP_SUMMARY" ;;
+            1) echo "changed=true" >> "$GITHUB_OUTPUT"; head -c 900000 "$RUNNER_TEMP/new/changes.md" | tee -a "$GITHUB_STEP_SUMMARY" ;;
             *) exit "$status" ;;
           esac
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
@@ -166,15 +98,29 @@ jobs:
           name: third-party-licenses
           path: ${{ runner.temp }}/new
           if-no-files-found: error
+      # Last, so that the new file is there also when a license is not allowed
+      - name: Check the licenses
+        run: |
+          set -euo pipefail
+          status=0
+          python3 .github/scripts/third_party_licenses.py check --accepted .github/licenses-accepted \
+            "$RUNNER_TEMP"/licenses/*.json > "$RUNNER_TEMP/check.md" || status=$?
+          tee -a "$GITHUB_STEP_SUMMARY" < "$RUNNER_TEMP/check.md"
+          if grep -q '^License not known' "$RUNNER_TEMP/check.md"; then
+            echo "::warning title=Licenses::Packages without a known license; the summary of this run names them."
+          fi
+          exit "$status"
       - name: Say what failed
         if: failure()
-        run: echo "::error title=Licenses, not a test::THIRD-PARTY-LICENSES.md could not be generated. No test or build is affected."
+        run: echo "::error title=Licenses, not a test::The license scan failed. No test or build is affected."
 
-  # The only job that may write. It gets the generated file, not FOSSA's key.
+  # The only job that may write. It gets the generated file and runs no package.
   propose:
     name: Licenses, pull request
-    needs: third-party-file
-    if: ${{ !cancelled() && needs.third-party-file.outputs.changed == 'true' }}
+    needs: licenses
+    if: >-
+      ${{ !cancelled() && needs.licenses.outputs.changed == 'true' &&
+      (github.event_name == 'schedule' || inputs.update) }}
     runs-on: ubuntu-24.04
     timeout-minutes: 15
     permissions:
@@ -195,11 +141,3 @@ jobs:
       - name: Say what failed
         if: failure()
         run: echo "::error title=Licenses, not a test::The pull request for THIRD-PARTY-LICENSES.md failed. No test or build is affected."
-
-  # Doesn't wait for FOSSA: the SBOMs need no key.
-  sbom:
-    name: Licenses
-    if: ${{ (github.event_name == 'schedule' || inputs.update) && !inputs.ref }}
-    uses: ./.github/workflows/sbom.yaml
-    permissions:
-      contents: read
