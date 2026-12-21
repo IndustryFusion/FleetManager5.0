@@ -16,7 +16,8 @@
 """Makes THIRD-PARTY-LICENSES.md, without a key or an account.
 
   collect  the packages that syft found below a folder, as JSON, with their
-           licenses and the license files they bring along
+           licenses and the license files they bring along; an npm package without one may
+           have the text in its README
   build    write THIRD-PARTY-LICENSES.md from such JSON files. The part between
            the MANUAL markers is maintained by hand and is carried over as it is
   compare  exit 0 when two files are the same, else 1; prints the packages that
@@ -108,6 +109,25 @@ def python_licenses(info):
     return []
 
 
+def readme_texts(root, folder):
+    """The license section of a package's README, when it has a notice and not only the license's name"""
+    for name in sorted(os.listdir(folder)):
+        text = read_below(root, os.path.join(folder, name)) if re.match(r'readme(\.|$)', name, re.I) else None
+        section, level = [], 0
+        for line in (text or '').split('\n'):
+            heading = re.match(r'(#{1,6})\s*(.*)', line)
+            if heading and level and len(heading[1]) <= level:
+                break
+            if heading and not level and re.search(r'licen[cs]e', heading[2], re.I):
+                level = len(heading[1])
+            if level:
+                section.append(line)
+        section = '\n'.join(section).strip()
+        if re.search(r'copyright|\(c\)|\u00a9|permission is hereby', section, re.I):
+            return [section]
+    return []
+
+
 def jar_texts(path):
     with zipfile.ZipFile(path) as jar:
         for item in sorted(jar.infolist(), key=lambda i: i.filename):
@@ -141,6 +161,7 @@ def collect(kind, syft, root):
                 continue
             url = f'https://www.npmjs.com/package/{name}/v/{quote(version)}'
             texts = [read_below(root, f) for f in license_files(folder)]
+            texts = texts if any(texts) else readme_texts(root, folder)
         elif kind == 'python':
             # Installed from a folder: the application itself
             direct = read_below(root, os.path.join(folder, 'direct_url.json'))
@@ -274,6 +295,13 @@ def fenced(text):
     return f'{fence}text\n{text}\n{fence}'
 
 
+def standard_texts(licenses):
+    """For a package without a text: links to the general texts of the licenses it names"""
+    names = [w for x in licenses for w in tokens(x) if re.match(r'(MIT|ISC|[A-Za-z0-9]+-[0-9A-Za-z.-]+)$', w)]
+    links = [f'[{n}](https://spdx.org/licenses/{n}.html)' for n in dict.fromkeys(names) if not n.endswith('-exception-2.0')]
+    return 'none in the package' + (f"; general text: {', '.join(links)}" if links else '')
+
+
 def manual_part(current):
     if current.count(BEGIN) != 1 or current.count(END) != 1 or current.index(BEGIN) > current.index(END):
         raise LicenseError('the current file has no part between the MANUAL markers')
@@ -305,7 +333,7 @@ def build(packages, current, name, url):
         licenses = [f'({x})' if len(package['licenses']) > 1 and ' OR ' in x else x for x in package['licenses']]
         rows.append(f"| [{package['name']}]({package['url']}) | {cell(package['version'])} | {package['type']} | "
                     f"{cell(' AND '.join(licenses))} | "
-                    f"{' '.join(f'[{m}](#text-{m})' for m in marks) or 'none in the package'} |")
+                    f"{' '.join(f'[{m}](#text-{m})' for m in marks) or standard_texts(package['licenses'])} |")
     sections = [f"### Text {mark}\n\nOf {', '.join(sorted(set(users)))}\n\n{fenced(text)}"
                 for mark, (text, users) in sorted(texts.items(), key=lambda t: (t[1][1][0].lower(), t[0]))]
     return '\n'.join([

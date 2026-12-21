@@ -74,6 +74,24 @@ judged() {
     [ "$(jq -c '[.[]|[.name,.texts]]' out.json)" = '[["@org/b",["text b"]],["a",["text a","text bundled"]],["c",["text c"]]]' ]
 }
 
+@test "npm: without a license file, the README's license section counts, when it has a notice" {
+    mkdir -p root/node_modules/{a,b,c}
+    printf '# a\n\nCopyright of the logo: X\n\n## License\n\nCopyright (c) A\n\n### MIT\n\nPermission\n\n## Links\nmore\n' > root/node_modules/a/README.md
+    printf '# b\n## License\nMIT\n' > root/node_modules/b/readme.md
+    printf '# c\n## License\nCopyright (c) C\n' > root/node_modules/c/README.md
+    echo 'the file' > root/node_modules/c/LICENSE
+    syft "a|1|MIT|/node_modules/a/package.json" "b|1|MIT|/node_modules/b/package.json" "c|1|MIT|/node_modules/c/package.json" > syft.json
+    collect npm
+    [ "$(jq -c '[.[].texts]' out.json)" = '[["## License\n\nCopyright (c) A\n\n### MIT\n\nPermission"],[],["the file"]]' ]
+}
+
+@test "a package without a text is marked, with a link to the general text of its license" {
+    packages "bare|1|MIT OR Apache-2.0|" "words|1|Some License|" > bare.json
+    build bare.json
+    grep -qF '| none in the package; general text: [MIT](https://spdx.org/licenses/MIT.html), [Apache-2.0](https://spdx.org/licenses/Apache-2.0.html) |' new.md
+    grep -qF '| Some License | none in the package |' new.md
+}
+
 @test "a link that leads out of the folder is not read" {
     mkdir -p root/node_modules/a
     echo secret > outside
