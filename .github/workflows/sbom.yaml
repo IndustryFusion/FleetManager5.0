@@ -1,0 +1,97 @@
+#
+# Copyright (c) 2026 IndustryFusion Foundation
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+#   http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+#
+
+# Software bills of materials (SPDX as JSON), as in IndustryFusion/DigitalTwin: one
+# of the repository, from GitHub's dependency graph or, where that is off, from
+# syft; and one of every image, from syft. Each is an artifact "sbom-<name>".
+# license-scan.yaml calls it every night. It only reads.
+name: SBOM
+
+on:
+  workflow_call:
+  workflow_dispatch:
+  pull_request:
+    paths:
+      - ".github/workflows/sbom.yaml"
+      - ".github/scripts/sbom.sh"
+
+permissions:
+  contents: read
+
+jobs:
+  repository:
+    name: SBOM of the repository
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          persist-credentials: false
+      - name: SBOM from the dependency graph, else from syft
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          file="$RUNNER_TEMP/${GITHUB_REPOSITORY#*/}.spdx.json"
+          if gh api "repos/${GITHUB_REPOSITORY}/dependency-graph/sbom" --jq .sbom > "$file" &&
+             jq -e '.packages | length > 1' "$file" > /dev/null; then
+            echo "$(jq '.packages | length' "$file") packages, from the dependency graph"
+          else
+            echo "::notice::The dependency graph gave no SBOM; syft reads the repository"
+            bash .github/scripts/sbom.sh dir:. "$file"
+          fi
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: sbom-repository
+          path: ${{ runner.temp }}/*.spdx.json
+          if-no-files-found: error
+      - name: Say what failed
+        if: failure()
+        run: echo "::error title=Licenses, not a test::The SBOM of the repository failed. No test or build is affected."
+
+  image:
+    name: SBOM of ${{ matrix.name }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    strategy:
+      fail-fast: false
+      max-parallel: 4
+      matrix:
+        include:
+          - name: fleet50-backend
+            image: ibn40/fleet50-backend:latest
+          - name: fleet50-frontend
+            image: ibn40/fleet50-frontend:latest
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          persist-credentials: false
+      - name: SBOM of the published image
+        env:
+          NAME: ${{ matrix.name }}
+          IMAGE: ${{ matrix.image }}
+        run: |
+          set -euo pipefail
+          mkdir -p "$RUNNER_TEMP/sbom"
+          bash .github/scripts/sbom.sh "registry:${IMAGE}" "$RUNNER_TEMP/sbom/${NAME}.spdx.json"
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: sbom-${{ matrix.name }}
+          path: ${{ runner.temp }}/sbom
+          if-no-files-found: error
+      - name: Say what failed
+        if: failure()
+        run: echo "::error title=Licenses, not a test::The SBOM of an image failed. No test or build is affected."
