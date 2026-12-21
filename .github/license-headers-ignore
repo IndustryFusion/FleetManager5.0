@@ -1,0 +1,3 @@
+# Files that .github/scripts/license-headers.sh does not ask for a header:
+# one git pattern per line
+frontend/src/app/flag.css
